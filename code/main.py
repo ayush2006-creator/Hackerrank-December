@@ -19,6 +19,9 @@ import os
 import re
 import sqlite3
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -862,111 +865,162 @@ def deterministic_rationale(
 
 
 def literal_facts(text: str) -> set[str]:
-    """Return IDs and numeric claims which must be sourced from canonical text."""
-    patterns = (r"\$\d+(?:\.\d+)?", r"\b\d+(?:\.\d+)?%", r"\b(?:ad|scope|delivery|case|campaign)[_-]\d+\b", r"\b\d+(?:\.\d+)?\b")
+    """Return normalized IDs and numeric claims which must match canonical text."""
     facts: set[str] = set()
-    for pattern in patterns:
-        facts.update(re.findall(pattern, text, flags=re.IGNORECASE))
+    for match in re.findall(r"\b(?:ad|scope|delivery|case|campaign|ab-test|video-segment)[_-]\d+\b", text, flags=re.IGNORECASE):
+        facts.add(match.lower())
+    for num in re.findall(r"\$?\b\d+(?:\.\d+)?%?", text):
+        cleaned = num.lstrip("$").rstrip("%")
+        val = float(cleaned)
+        facts.add(str(int(val)) if val.is_integer() else str(val))
     return facts
 
 
-def _call_bedrock_json(system_text: str, user_payload: dict[str, Any], max_tokens: int = 1400) -> tuple[dict[str, Any], dict[str, int]]:
-    load_local_env()
-    try:
-        import boto3
-    except ImportError as exc:
-        raise RuntimeError("Install boto3 in the active virtual environment.") from exc
-    if not os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
-        raise RuntimeError("AWS_BEARER_TOKEN_BEDROCK is required for the Bedrock writer.")
-    client = boto3.client("bedrock-runtime", region_name=os.environ.get("AWS_REGION", "us-east-1"))
-    response = client.converse(
-        modelId="openai.gpt-oss-120b-1:0",
-        system=[{"text": system_text}],
-        messages=[{"role": "user", "content": [{"text": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))}]}],
-        inferenceConfig={"maxTokens": max_tokens, "temperature": 0.1},
-    )
-    blocks = response["output"]["message"]["content"]
-    text = "".join(block.get("text", "") for block in blocks).strip()
-    if not text:
-        raise RuntimeError(f"Bedrock writer returned no text blocks; block keys: {[sorted(block) for block in blocks]}")
-    fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I).strip()
-    match = re.search(r"\{.*\}\s*$", fenced, flags=re.S)
-    payload = json.loads(match.group(0) if match else fenced)
-    usage = response.get("usage", {})
-    return payload, {
-        "inputTokens": int(usage.get("inputTokens", 0)),
-        "outputTokens": int(usage.get("outputTokens", 0)),
-    }
+BEDROCK_MODEL_ID = "openai.gpt-oss-120b-1:0"
+ALLOWED_CREATIVE_KEYS = ("ad_variant_id", "element", "reference", "proposed_change", "reason", "source_id")
+_THREAD_LOCAL = threading.local()
+_USAGE_LOCK = threading.Lock()
 
 
-def bedrock_rationale(canonical_rationale: str, usage_totals: dict[str, int] | None = None) -> str:
-    payload, usage = _call_bedrock_json(
-        "You write only factual decision rationales from supplied structured facts.",
-        {
-            "instruction": "Paraphrase the supplied canonical rationale in one or two concise sentences. Do not add any fact, number, ID, metric, comparison, or claim. Do not explain your reasoning. Return JSON only with one key: rationale.",
-            "canonical_rationale": canonical_rationale,
-        },
-        max_tokens=1200,
-    )
-    if usage_totals is not None:
+def _get_bedrock_client() -> Any:
+    client = getattr(_THREAD_LOCAL, "bedrock_client", None)
+    if client is None:
+        load_local_env()
+        try:
+            import boto3
+        except ImportError as exc:
+            raise RuntimeError("Install boto3 in the active virtual environment.") from exc
+        if not os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
+            raise RuntimeError("AWS_BEARER_TOKEN_BEDROCK is required for the Bedrock writer.")
+        client = boto3.client("bedrock-runtime", region_name=os.environ.get("AWS_REGION", "us-east-1"))
+        _THREAD_LOCAL.bedrock_client = client
+    return client
+
+
+def _record_usage(usage_totals: dict[str, Any] | None, usage: dict[str, int], fallback: bool = False) -> None:
+    if usage_totals is None:
+        return
+    with _USAGE_LOCK:
         usage_totals["calls"] += 1
-        usage_totals["inputTokens"] += usage["inputTokens"]
-        usage_totals["outputTokens"] += usage["outputTokens"]
+        usage_totals["inputTokens"] += usage.get("inputTokens", 0)
+        usage_totals["outputTokens"] += usage.get("outputTokens", 0)
+        if fallback:
+            usage_totals["fallbacks"] += 1
+
+
+def _call_bedrock_json(system_text: str, user_payload: dict[str, Any], max_tokens: int = 1400) -> tuple[dict[str, Any], dict[str, int]]:
+    client = _get_bedrock_client()
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = client.converse(
+                modelId=BEDROCK_MODEL_ID,
+                system=[{"text": system_text}],
+                messages=[{"role": "user", "content": [{"text": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))}]}],
+                inferenceConfig={"maxTokens": max_tokens, "temperature": 0.1},
+            )
+            blocks = response["output"]["message"]["content"]
+            text = "".join(block.get("text", "") for block in blocks).strip()
+            if not text:
+                raise RuntimeError(f"Bedrock writer returned no text blocks; block keys: {[sorted(block) for block in blocks]}")
+            fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I).strip()
+            match = re.search(r"\{.*\}\s*$", fenced, flags=re.S)
+            payload = json.loads(match.group(0) if match else fenced)
+            usage = response.get("usage", {})
+            return payload, {
+                "inputTokens": int(usage.get("inputTokens", 0)),
+                "outputTokens": int(usage.get("outputTokens", 0)),
+            }
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.8 * (2**attempt))
+    assert last_exc is not None
+    raise last_exc
+
+
+def bedrock_rationale(canonical_rationale: str, usage_totals: dict[str, Any] | None = None) -> str:
+    try:
+        payload, usage = _call_bedrock_json(
+            "You write only factual decision rationales from supplied structured facts.",
+            {
+                "instruction": "Paraphrase the supplied canonical rationale in one or two concise sentences. Do not add any fact, number, ID, metric, comparison, or claim. Do not explain your reasoning. Return JSON only with one key: rationale.",
+                "canonical_rationale": canonical_rationale,
+            },
+            max_tokens=1200,
+        )
+    except Exception:  # noqa: BLE001
+        _record_usage(usage_totals, {}, fallback=True)
+        return canonical_rationale
     rationale = payload.get("rationale")
     if not isinstance(rationale, str) or not rationale.strip():
-        raise RuntimeError("Bedrock writer returned no rationale")
+        _record_usage(usage_totals, usage, fallback=True)
+        return canonical_rationale
     rationale = rationale.strip()
     if literal_facts(rationale) != literal_facts(canonical_rationale):
+        _record_usage(usage_totals, usage, fallback=True)
         return canonical_rationale
+    _record_usage(usage_totals, usage, fallback=False)
     return rationale
 
 
 def bedrock_enrich_creative_and_tests(
     request: dict[str, str],
-    ads: dict[str, dict[str, Any]],
+    relevant_ads: list[dict[str, Any]],
+    allocations: list[dict[str, Any]],
+    leftover: float,
     video_segments: list[dict[str, Any]],
     ab_rows: list[dict[str, Any]],
     creative_recs: list[dict[str, Any]],
     proposed_comps: list[dict[str, Any]],
-    usage_totals: dict[str, int] | None = None,
+    usage_totals: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Use Bedrock to write natural creative edits and proposed test designs grounded in verified IDs."""
     if not creative_recs and not proposed_comps:
         return creative_recs, proposed_comps
-    allowed_ids = set(ads) | {s["segment_report_id"] for s in video_segments} | {r["comparison_id"] for r in ab_rows}
-    payload, usage = _call_bedrock_json(
-        "You are a marketing strategist. Return strict JSON matching the requested schema using only the provided IDs and facts.",
-        {
-            "instruction": (
-                "Given the client question, ad creatives, video segments, and baseline creative/test drafts, "
-                "refine creative_recommendations and proposed_comparison (arms, varied, held_fixed, decision_rule). "
-                "Do not alter any IDs or numeric feasibility fields. Return JSON with keys: "
-                "creative_recommendations (array) and proposed_comparison (object or null)."
-            ),
-            "question": request["question"],
-            "ads": list(ads.values()),
-            "video_segments": video_segments,
-            "baseline_creative_recommendations": creative_recs,
-            "baseline_proposed_comparison": proposed_comps[0] if proposed_comps else None,
-        },
-    )
-    if usage_totals is not None:
-        usage_totals["calls"] += 1
-        usage_totals["inputTokens"] += usage["inputTokens"]
-        usage_totals["outputTokens"] += usage["outputTokens"]
-
-    new_creative = payload.get("creative_recommendations")
-    if isinstance(new_creative, list) and new_creative:
-        valid = all(
-            isinstance(item, dict)
-            and (item.get("ad_variant_id") is None or item.get("ad_variant_id") in ads)
-            and (not item.get("source_id") or item.get("source_id") in allowed_ids)
-            and isinstance(item.get("element"), str)
-            and isinstance(item.get("proposed_change"), str)
-            for item in new_creative
+    try:
+        payload, usage = _call_bedrock_json(
+            "You are a marketing strategist. Return strict JSON matching the requested schema using only the provided IDs and facts.",
+            {
+                "instruction": (
+                    "Refine the prose in baseline_creative_recommendations (keep exact array length, exact ad_variant_id, "
+                    "and exact source_id; use only keys: ad_variant_id, element, reference, proposed_change, reason, source_id) "
+                    "and baseline_proposed_comparison (arms, varied, held_fixed, decision_rule). "
+                    "Do not invent budget splits, metrics, or extra items. Return JSON with keys: "
+                    "creative_recommendations (array) and proposed_comparison (object or null)."
+                ),
+                "question": request["question"],
+                "approved_allocations": allocations,
+                "unallocated_budget_usd": int(leftover) if leftover.is_integer() else leftover,
+                "ads": relevant_ads,
+                "video_segments": video_segments,
+                "baseline_creative_recommendations": creative_recs,
+                "baseline_proposed_comparison": proposed_comps[0] if proposed_comps else None,
+            },
         )
-        if valid:
-            creative_recs = new_creative
+    except Exception:  # noqa: BLE001
+        _record_usage(usage_totals, {}, fallback=True)
+        return creative_recs, proposed_comps
+
+    _record_usage(usage_totals, usage, fallback=False)
+    new_creative = payload.get("creative_recommendations")
+    if isinstance(new_creative, list) and len(new_creative) == len(creative_recs):
+        sanitized: list[dict[str, Any]] = []
+        valid = True
+        for base_item, item in zip(creative_recs, new_creative):
+            if not isinstance(item, dict):
+                valid = False
+                break
+            if not isinstance(item.get("element"), str) or not isinstance(item.get("proposed_change"), str):
+                valid = False
+                break
+            merged_item = {k: item[k] for k in ALLOWED_CREATIVE_KEYS if k in item and item[k] is not None}
+            merged_item["ad_variant_id"] = base_item.get("ad_variant_id")
+            if "source_id" in base_item:
+                merged_item["source_id"] = base_item["source_id"]
+            sanitized.append(merged_item)
+        if valid and sanitized:
+            creative_recs = sanitized
 
     new_prop = payload.get("proposed_comparison")
     if isinstance(new_prop, dict) and proposed_comps:
@@ -1010,8 +1064,17 @@ def build_record(
         request, candidates, allocations, ads, peer_deliveries, ab_rows, video_segments, leftover
     )
     if writer == "bedrock" and (creative_recs or proposed_comps):
+        relevant_ads = [ads[ad_id] for ad_id in sorted(referenced_ad_ids) if ad_id in ads]
         creative_recs, proposed_comps = bedrock_enrich_creative_and_tests(
-            request, ads, video_segments, ab_rows, creative_recs, proposed_comps, usage_totals=usage_totals
+            request,
+            relevant_ads,
+            allocations,
+            leftover,
+            video_segments,
+            ab_rows,
+            creative_recs,
+            proposed_comps,
+            usage_totals=usage_totals,
         )
 
     comparisons = analyzed_comps + proposed_comps
@@ -1078,6 +1141,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("/tmp/hybrid_pipeline_output.csv"))
     parser.add_argument("--case-id")
     parser.add_argument("--writer", choices=("deterministic", "bedrock"), default="deterministic")
+    parser.add_argument("--workers", type=int, default=0, help="Worker threads (default: 8 for bedrock, 1 for deterministic).")
+    parser.add_argument("--usage-json", type=Path)
     parser.add_argument("--debug-json", type=Path)
     args = parser.parse_args()
 
@@ -1086,18 +1151,40 @@ def main() -> None:
         requests = [row for row in requests if row["case_id"] == args.case_id]
         if not requests:
             parser.error(f"No request found for {args.case_id}")
-    records: list[dict[str, Any]] = []
-    debug: dict[str, Any] = {}
-    usage_totals = {"calls": 0, "inputTokens": 0, "outputTokens": 0}
-    for request in requests:
+
+    workers = args.workers or (8 if args.writer == "bedrock" else 1)
+    usage_totals: dict[str, Any] = {
+        "model_id": BEDROCK_MODEL_ID if args.writer == "bedrock" else "none",
+        "requests": len(requests),
+        "calls": 0,
+        "fallbacks": 0,
+        "inputTokens": 0,
+        "outputTokens": 0,
+    }
+
+    def run_one(request: dict[str, str]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         record, candidates = build_record(request, args.dataset, args.writer, usage_totals=usage_totals)
-        records.append(record)
-        debug[request["case_id"]] = {"candidates": candidates, "record": record}
         print(f"planned {request['case_id']}", file=sys.stderr)
+        return record, candidates
+
+    if workers > 1 and len(requests) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(run_one, requests))
+    else:
+        results = [run_one(request) for request in requests]
+
+    records = [record for record, _ in results]
+    debug = {
+        request["case_id"]: {"candidates": candidates, "record": record}
+        for request, (record, candidates) in zip(requests, results)
+    }
     write_output(records, args.output)
     if args.debug_json:
         args.debug_json.parent.mkdir(parents=True, exist_ok=True)
         args.debug_json.write_text(json.dumps(debug, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.usage_json:
+        args.usage_json.parent.mkdir(parents=True, exist_ok=True)
+        args.usage_json.write_text(json.dumps(usage_totals, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Wrote {len(records)} plan(s) to {args.output}")
     if args.writer == "bedrock":
         print(f"Bedrock usage: {usage_totals}")
