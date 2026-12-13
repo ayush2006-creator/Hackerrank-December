@@ -1,0 +1,14 @@
+# Local credentials and generated training artifacts
+.env
+code/augmentation/generated/
+
+# Development log, traces, and submission artifacts (keep out of version control)
+log.txt
+output.csv
+*.zip
+submission-stage/
+
+# Python runtime files
+__pycache__/
+*.py[cod]
+.venv/
